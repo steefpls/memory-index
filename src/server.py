@@ -1,6 +1,8 @@
 """Memory Index MCP server — persistent entity/observation/relation memory.
 
-Provides 29 MCP tools for knowledge management via FastMCP:
+Provides MCP tools for knowledge management via FastMCP (the plain URL lists
+the everyday ones plus more_tools / run_tool, which reach vault admin,
+re-embedding, vacuum and graph analysis: src/tool_gateway.py):
 - 6 entity tools, 3 observation tools, 2 relation tools
 - 2 search/graph tools (calibrated observation-level semantic search with an
   opt-in associative strategy, plus neighbor traversal)
@@ -766,6 +768,14 @@ def import_vault(input_path: str, vault: str = "") -> str:
 
 
 # --- Startup ---
+
+# Last, after every tool: the plain URL lists all but the rarely used tools
+# plus more_tools / run_tool, which reach them; ?tools=all lists everything.
+# See src/tool_gateway.py.
+from src import tool_gateway  # noqa: E402
+
+tool_gateway.install(mcp)
+
 
 def _startup_check():
     """Validate state and start search init in background."""

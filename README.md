@@ -16,7 +16,15 @@ This creates a venv, installs deps, exports the ONNX model (~274MB download on f
 
 Settings load in the fleet's one order (`src/envload.py`): the process environment wins, then every key the box's `instance.env` sets (`INSTANCE_ROOT`, else `C:\daemon-hub`, else the checkout's parent), then this checkout's `.env`. On a fleet box the MCP port, host and key and the embed device live in `.env`, not in NSSM. The daemon logs one start-up line naming where each setting came from, never a value.
 
-## Tools (31)
+## Tools (31, plus more_tools and run_tool)
+
+The plain `/mcp/<key>` URL lists 22 of them plus `more_tools` and `run_tool`.
+Vault admin (`create_vault`, `delete_vault`, `export_vault`, `import_vault`),
+re-embedding (`reembed_entity`, `reembed_status`), `vacuum_store` and graph
+analysis (`analyze_graph`, `visualize_graph`) are hidden from that list:
+`more_tools` shows them with their schemas and `run_tool` calls them.
+`?tools=all` lists everything, without the gateway. Steve's call on
+2026-12-11: none had been called in 60 days. See `src/tool_gateway.py`.
 
 ### Entities & observations
 
