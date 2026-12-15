@@ -40,6 +40,8 @@ analysis (`analyze_graph`, `visualize_graph`) are hidden from that list:
 | `list_entities` | Paginated list, filter by vault / type |
 | `add_observation` | Add one observation to an entity (supports `supersedes` and `occurred_at`) |
 | `add_observations` | Add multiple observations to one entity in a single call — one embed pass, one write |
+| `supersede_observation` | Retire one stored fact in favour of another already stored, on any entity in the same vault |
+| `stale_candidates` | The older facts search returned most in 30 days, each with newer similar facts, for the nightly gardener to check (behind `more_tools`) |
 | `delete_observation` | Soft-delete an observation by ID; revives anything it superseded |
 | `undelete_observation` | Restore a soft-deleted observation (re-embeds it; supersession state preserved) |
 

@@ -264,13 +264,17 @@ def add_observation(name_or_id: str, content: str,
                     supersedes: str = "", occurred_at: str = "") -> str:
     """Add an observation (fact) to an existing entity.
 
+    The answer lists similar facts already stored, if any: retire those the
+    new one makes wrong with supersede_observation.
+
     Args:
         name_or_id: Entity name or ID.
         content: The observation text.
         vault: Vault name (helps disambiguate names).
         source: Optional source attribution.
-        supersedes: Optional observation ID that this replaces. The old
-                    observation is kept for history but excluded from search.
+        supersedes: Optional observation ID that this replaces, on any entity
+                    in the same vault. The old observation is kept for history
+                    but excluded from search.
         occurred_at: Optional ISO date/datetime (YYYY-MM-DD or full ISO) for
                      when the fact actually happened, as distinct from when it
                      was recorded. Leave empty to use the ingestion time.
@@ -305,6 +309,38 @@ def add_observations(name_or_id: str, contents: list[str],
     from src.tools.entities import tool_add_observations
     return tool_add_observations(name_or_id, contents, vault, source,
                                  occurred_at)
+
+
+@mcp.tool()
+@_guarded()
+def supersede_observation(old_id: str, new_id: str) -> str:
+    """Retire a stored fact that another stored fact has made wrong.
+
+    The old one is kept for history but leaves search. Both must be in the
+    same vault; they may be on different entities. Use it only when the old
+    fact is no longer true, not when the new one just adds to it.
+
+    Args:
+        old_id: The observation that is out of date.
+        new_id: The observation that states what is true now.
+    """
+    from src.tools.stale import tool_supersede_observation
+    return tool_supersede_observation(old_id, new_id)
+
+
+@mcp.tool()
+@_guarded('vault')
+def stale_candidates(vault: str = "", limit: int = 10) -> str:
+    """Older facts that search returns most, each with newer similar facts, to
+    check for being out of date. Listing one marks it checked for 60 days.
+    For the nightly memory gardener.
+
+    Args:
+        vault: Vault to check (empty = all vaults).
+        limit: Max facts to list (1-30).
+    """
+    from src.tools.stale import tool_stale_candidates
+    return tool_stale_candidates(vault, limit)
 
 
 @mcp.tool()

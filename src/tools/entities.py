@@ -14,6 +14,7 @@ from src.indexer.store import (
 from src.graph.manager import get_relations_for_entity, remove_entity_relations
 from src.models.entity import ENTITY_TYPES
 from src.tools.brief import source_tag
+from src.tools.stale import related_note
 
 logger = logging.getLogger(__name__)
 
@@ -567,11 +568,19 @@ def tool_add_observation(name_or_id: str, content: str,
         return "Error: failed to add observation."
 
     msg = f"Observation added to '{entity.name}': id={obs.id}"
+    not_retired = ""
     if supersedes:
-        msg += f", supersedes={supersedes}"
+        old = get_observation(supersedes)
+        if old is not None and old.superseded_by == obs.id:
+            msg += f", supersedes={supersedes}"
+        else:
+            not_retired = (f"\n  Warning: '{supersedes}' was NOT superseded: no such observation "
+                           f"in vault '{entity.vault}'. The new fact is saved.")
     if obs.occurred_at:
         msg += f", occurred_at={obs.occurred_at}"
+    msg += not_retired
     msg += _truncation_note(entity.entity_type, entity.name, [content])
+    msg += related_note(entity.vault, [obs])
     return msg
 
 
@@ -637,7 +646,7 @@ def tool_add_observations(name_or_id: str, contents: list[str],
     note = _truncation_note(entity.entity_type, entity.name, items)
     if note:
         lines.append(note.strip())
-    return "\n".join(lines)
+    return "\n".join(lines) + related_note(entity.vault, created)
 
 
 def tool_delete_observation(observation_id: str) -> str:

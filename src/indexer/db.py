@@ -72,6 +72,16 @@ CREATE TABLE IF NOT EXISTS relations (
 );
 CREATE INDEX IF NOT EXISTS idx_relations_from ON relations(from_entity);
 CREATE INDEX IF NOT EXISTS idx_relations_to ON relations(to_entity);
+CREATE TABLE IF NOT EXISTS search_hits (
+    observation_id TEXT NOT NULL,
+    day            TEXT NOT NULL,
+    n              INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (observation_id, day)
+);
+CREATE TABLE IF NOT EXISTS stale_checks (
+    observation_id TEXT PRIMARY KEY,
+    checked_at     TEXT NOT NULL
+);
 """
 
 
@@ -331,8 +341,56 @@ def hard_delete_observations(observation_ids: list[str]) -> None:
         return
     with _DB_LOCK:
         conn = _connect()
-        conn.executemany("DELETE FROM observations WHERE id = ?",
-                         [(oid,) for oid in observation_ids])
+        rows = [(oid,) for oid in observation_ids]
+        conn.executemany("DELETE FROM observations WHERE id = ?", rows)
+        conn.executemany("DELETE FROM search_hits WHERE observation_id = ?", rows)
+        conn.executemany("DELETE FROM stale_checks WHERE observation_id = ?", rows)
+        conn.commit()
+
+
+# ---------- What search returns, and which of it was checked (tools/stale.py) ----------
+
+HITS_KEEP_DAYS = 90
+
+
+def add_search_hits(observation_ids: list[str], day: str) -> None:
+    """Count one return of each observation on `day` (YYYY-MM-DD)."""
+    if not observation_ids:
+        return
+    with _DB_LOCK:
+        conn = _connect()
+        conn.executemany(
+            "INSERT INTO search_hits(observation_id, day, n) VALUES (?, ?, 1) "
+            "ON CONFLICT(observation_id, day) DO UPDATE SET n = n + 1",
+            [(oid, day) for oid in observation_ids])
+        conn.commit()
+
+
+def top_search_hits(since: str, checked_before: str) -> list[tuple[str, int]]:
+    """[(observation id, times returned since `since`)], most first, leaving
+    out those checked at or after `checked_before`. Also drops counts older
+    than HITS_KEEP_DAYS."""
+    with _DB_LOCK:
+        conn = _connect()
+        conn.execute("DELETE FROM search_hits WHERE day < date('now', ?)",
+                     (f"-{HITS_KEEP_DAYS} days",))
+        conn.commit()
+        return [(r[0], r[1]) for r in conn.execute(
+            "SELECT h.observation_id, SUM(h.n) AS total FROM search_hits h "
+            "LEFT JOIN stale_checks c ON c.observation_id = h.observation_id "
+            "WHERE h.day >= ? AND (c.checked_at IS NULL OR c.checked_at < ?) "
+            "GROUP BY h.observation_id ORDER BY total DESC, h.observation_id",
+            (since, checked_before))]
+
+
+def mark_checked(observation_ids: list[str], checked_at: str) -> None:
+    if not observation_ids:
+        return
+    with _DB_LOCK:
+        conn = _connect()
+        conn.executemany(
+            "INSERT OR REPLACE INTO stale_checks(observation_id, checked_at) VALUES (?, ?)",
+            [(oid, checked_at) for oid in observation_ids])
         conn.commit()
 
 

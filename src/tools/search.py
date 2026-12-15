@@ -273,6 +273,9 @@ def search_memory(query: str, vault: str = "", n_results: int = DEFAULT_N_RESULT
     else:
         combined = selected + appended
 
+    from src.tools.stale import record_hits
+    record_hits([item["observation_id"] for item in combined])
+
     if gated and not combined:
         if output_format == "json":
             return _format_json([], query, strategy=strategy, above_threshold_count=0)

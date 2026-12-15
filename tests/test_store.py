@@ -497,19 +497,38 @@ class TestEntityStore(unittest.TestCase):
 
         self.assertEqual(get_observation_count(vault="test"), 1)
 
-    def test_supersede_wrong_entity_ignored(self):
-        """Superseding an observation from a different entity should be ignored."""
+    def test_supersede_reaches_another_entity_in_the_same_vault(self):
+        """A replacement is often filed under another entity (a product's old
+        and new name): the old fact still has to leave search."""
         from src.indexer.store import create_entity, add_observation, get_observations
 
-        entity_a = create_entity("A", "project", "test")
-        entity_b = create_entity("B", "project", "test")
-        obs_a = add_observation(entity_a.id, "Fact for A")
-        add_observation(entity_b.id, "Fact for B", supersedes=obs_a.id)
+        old_name = create_entity("PropertyMatchPro", "project", "test")
+        new_name = create_entity("ANJU", "project", "test")
+        old = add_observation(old_name.id, "The tagline is A")
+        new = add_observation(new_name.id, "The tagline is B", supersedes=old.id)
 
-        # obs_a should NOT be superseded since it belongs to a different entity
-        current_a = get_observations(entity_a.id)
-        self.assertEqual(len(current_a), 1)
-        self.assertFalse(current_a[0].is_superseded)
+        self.assertEqual(get_observations(old_name.id), [])
+        self.assertEqual(old.superseded_by, new.id)
+
+    def test_supersede_never_reaches_another_vault(self):
+        from src.indexer.store import create_entity, add_observation
+
+        a = create_entity("A", "project", "test")
+        b = create_entity("B", "project", "other")
+        old = add_observation(a.id, "Fact for A")
+        add_observation(b.id, "Fact for B", supersedes=old.id)
+        self.assertFalse(old.is_superseded)
+
+    def test_deleting_the_replacements_entity_revives_the_old_fact(self):
+        from src.indexer.store import create_entity, add_observation, delete_entity
+
+        a = create_entity("A", "project", "test")
+        b = create_entity("B", "project", "test")
+        old = add_observation(a.id, "Fact for A")
+        add_observation(b.id, "Newer fact", supersedes=old.id)
+        delete_entity(b.id)
+        self.assertFalse(old.is_superseded)
+        self.assertIsNone(old.superseded_at)
 
     def test_supersede_chain(self):
         """Multiple supersedes in a chain should only leave the latest current."""

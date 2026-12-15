@@ -316,6 +316,15 @@ def delete_entity(entity_id: str) -> bool:
                 obs_ids_to_remove.append(obs.id)
                 touched_obs.append(obs)
 
+        # A fact on another entity that one of these replaced is current again,
+        # as when the replacement alone is deleted.
+        gone = set(obs_ids_to_remove)
+        for obs in _observations.values():
+            if obs.superseded_by in gone and not obs.deleted:
+                obs.superseded_by = ""
+                obs.superseded_at = None
+                touched_obs.append(obs)
+
         db.upsert_entities([ent])
         db.upsert_observations(touched_obs)
 
@@ -607,7 +616,11 @@ def add_observation(entity_id: str, content: str, source: str = "",
         touched = [obs]
         if supersedes:
             old_obs = _observations.get(supersedes)
-            if old_obs and not old_obs.deleted and old_obs.entity_id == entity_id:
+            old_ent = _entities.get(old_obs.entity_id) if old_obs else None
+            # Any entity in the same vault: a fact's replacement is often filed
+            # under another entity (a product's old and new name).
+            if (old_obs and not old_obs.deleted and old_ent and not old_ent.deleted
+                    and old_ent.vault == ent.vault):
                 old_obs.superseded_by = obs.id
                 old_obs.superseded_at = _now_iso()
                 touched.append(old_obs)
@@ -768,6 +781,35 @@ def mark_superseded(observation_id: str, superseded_by: str,
         obs.superseded_at = (superseded_at or "").strip() or None
         db.upsert_observations([obs])
     return True
+
+
+def supersede_observation(old_id: str, new_id: str) -> tuple[bool, str]:
+    """Retire one existing observation in favour of another, now. Returns
+    (done, message). Both must be live facts in the same vault; the entity may
+    differ. Requiring the new one to be active is also what keeps chains free
+    of loops."""
+    _load_store()
+    with STORE_LOCK:
+        found = []
+        for oid in (old_id, new_id):
+            obs = _observations.get(oid)
+            ent = _entities.get(obs.entity_id) if obs else None
+            if obs is None or obs.deleted or ent is None or ent.deleted or _hidden(ent):
+                return False, f"Observation not found: '{oid}'"
+            found.append((obs, ent))
+        (old, old_ent), (new, new_ent) = found
+        if old.id == new.id:
+            return False, "an observation can't supersede itself"
+        if old_ent.vault != new_ent.vault:
+            return False, f"they are in different vaults ('{old_ent.vault}' and '{new_ent.vault}')"
+        if old.is_superseded:
+            return False, f"{old.id} is already superseded by {old.superseded_by}"
+        if new.is_superseded:
+            return False, f"{new.id} is itself superseded by {new.superseded_by}: use the current fact"
+        old.superseded_by = new.id
+        old.superseded_at = _now_iso()
+        db.upsert_observations([old])
+    return True, f"Superseded {old.id} ('{old_ent.name}') by {new.id} ('{new_ent.name}')"
 
 
 def restore_entity_timestamps(entity_id: str, created_at: str = "",

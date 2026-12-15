@@ -39,7 +39,7 @@ HIDDEN_TOOLS = frozenset({
     # vault admin
     "create_vault", "delete_vault", "export_vault", "import_vault",
     # maintenance
-    "reembed_entity", "reembed_status", "vacuum_store",
+    "reembed_entity", "reembed_status", "vacuum_store", "stale_candidates",
     # graph analysis
     "analyze_graph", "visualize_graph",
 })
@@ -53,7 +53,8 @@ MODE_ALL = "all"
 MORE_TOOLS_DESCRIPTION = (
     "More memory-index tools, not in your list: vault admin (create, delete, "
     "export, import a vault), re-embedding (reembed_entity, reembed_status), "
-    "vacuum_store, and graph analysis (analyze_graph: PageRank, communities, "
+    "vacuum_store, stale_candidates (often-returned facts that may be out of "
+    "date), and graph analysis (analyze_graph: PageRank, communities, "
     "gaps; visualize_graph). Returns each one's name, description and input "
     "schema, filtered by `query` (name or description, case-insensitive); "
     "call one with run_tool.")

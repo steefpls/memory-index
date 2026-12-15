@@ -70,7 +70,7 @@ class TestToolGateway(ToolTestCase):
 
     def test_hidden_names_are_real_tools(self):
         self.assertLessEqual(set(tool_gateway.HIDDEN_TOOLS), set(self.all_names()))
-        self.assertEqual(len(tool_gateway.HIDDEN_TOOLS), 9)
+        self.assertEqual(len(tool_gateway.HIDDEN_TOOLS), 10)
         for kept in ("search_memory", "add_observation", "get_entity", "create_entity",
                      "list_vaults", "memory_status", "run_librarian", "merge_entities",
                      "delete_entity", "point_in_time", "get_temporal_neighbors"):
@@ -83,7 +83,7 @@ class TestToolGateway(ToolTestCase):
         for query in ("", "?tools=core", "?tools=bogus"):
             self.assertEqual(self.names(query),
                              [n for n in everything if n not in tool_gateway.HIDDEN_TOOLS], query)
-        self.assertEqual(len(self.names()), len(everything) - 9)
+        self.assertEqual(len(self.names()), len(everything) - 10)
 
     def test_tools_all_lists_everything_without_the_gateway(self):
         self.assertEqual(self.names("?tools=all"),
