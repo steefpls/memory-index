@@ -390,6 +390,60 @@ class TestFilters(SearchTestCase):
         self.assertIn("date_axis", result)
 
 
+class TestDeadVectorRefetch(SearchTestCase):
+    """Superseding keeps a fact's vector, so the nearest raw hits can all be
+    retired facts. The vector query must widen until it has live facts
+    (2026-12-17: ~15% of production's raw hits were dead, up to 63%)."""
+
+    rows = (
+        [_row(f"d{i}", "e1", 0.01 + i * 0.01, f"retired fact {i}", superseded_by="l0")
+         for i in range(40)]
+        + [_row(f"l{i}", "e2", 0.50 + i * 0.01, f"live fact {i}") for i in range(10)]
+    )
+
+    def test_live_facts_beyond_the_dead_window_are_found(self):
+        payload = self.search_json(vault="test", n_results=5)
+        ids = [r["observation_id"] for r in payload["results"]]
+        self.assertEqual(ids, ["l0", "l1", "l2", "l3", "l4"])
+        sizes = [q["n_results"] for q in self.collections["test"].queries]
+        self.assertGreater(len(sizes), 1)
+        self.assertEqual(sizes, sorted(sizes))  # each retry is wider
+
+    def test_history_search_needs_no_retry(self):
+        payload = self.search_json(vault="test", n_results=5, include_superseded=True)
+        ids = [r["observation_id"] for r in payload["results"]]
+        self.assertEqual(ids[0], "d0")
+        self.assertEqual(len(self.collections["test"].queries), 1)
+
+    def test_retry_returns_no_more_than_asked(self):
+        from src.tools.search import _query_vault
+        items = _query_vault("test", [[0.1] * 8], 7, [], False)
+        self.assertEqual([i["observation_id"] for i in items],
+                         [f"l{i}" for i in range(7)])
+
+
+class TestNoRetryWithoutDeadVectors(SearchTestCase):
+    rows = [_row(f"l{i}", "e1", 0.10 + i * 0.01, f"live fact {i}") for i in range(30)]
+
+    def test_one_query_when_nothing_is_dropped(self):
+        self.search_json(vault="test", n_results=5)
+        self.assertEqual(len(self.collections["test"].queries), 1)
+
+    def test_retry_is_capped(self):
+        import src.tools.search as S
+        from src.tools.search import _query_vault
+        dead = [_row(f"d{i}", "e9", 0.001 * i, "retired", superseded_by="l0") for i in range(50)]
+        for r in dead:
+            self.collections["test"].rows.append(r)
+            from src.models.observation import Observation
+            self.store_observations[r["id"]] = Observation(
+                id=r["id"], entity_id="e9", content="retired", superseded_by="l0")
+        with patch.object(S, "_DEAD_REFETCH_CAP", 20):
+            items = _query_vault("test", [[0.1] * 8], 10, [], False)
+        self.assertEqual(items, [])  # all 20 nearest are dead and the cap stops the search
+        self.assertEqual([q["n_results"] for q in self.collections["test"].queries], [10, 20])
+
+
 class TestDateAxis(SearchTestCase):
     """since/before can window on record time (default) or event time."""
 

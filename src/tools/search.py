@@ -427,6 +427,16 @@ def _combine_where(conditions: list[dict]) -> dict | None:
     return {"$and": conditions}
 
 
+# Superseding a fact keeps its vector (include_superseded searches need it)
+# and the store join in _query_vault drops it, so a vector query's top
+# fetch_count can be mostly retired facts on a topic that changed often. On
+# 2026-12-17 production held 1,952 superseded vectors: ~15% of a search's raw
+# hits (up to 63%), and a replay at fetch 45 lost ~0.8 points of must-have
+# recall at 15 results (scratch/memeval2/fold). So when dead vectors leave
+# fewer than fetch_count live facts, the query is re-run wider, up to this.
+_DEAD_REFETCH_CAP = 1000
+
+
 def _query_vault(vault_name: str, query_embeddings, fetch_count: int,
                  where_conditions: list[dict], include_superseded: bool,
                  entity_ids: list[str] | None = None,
@@ -438,6 +448,11 @@ def _query_vault(vault_name: str, query_embeddings, fetch_count: int,
     source, entity context, supersession, timestamps) is joined back from the
     authoritative store row. A vector whose store row is missing is dropped —
     a stray embedding can never resurrect a deleted fact.
+
+    Returns at most fetch_count items, nearest first. When superseded or
+    missing rows crowd them out, the query is repeated with a wider window
+    (doubling, up to _DEAD_REFETCH_CAP) until fetch_count live items come
+    back or the vault has no more.
 
     entity_ids restricts the query to a candidate set (used by the associative
     pass to score graph neighbours with the real query embedding).
@@ -455,50 +470,59 @@ def _query_vault(vault_name: str, query_embeddings, fetch_count: int,
     if entity_ids:
         conditions.append({"entity_id": {"$in": list(entity_ids)}})
 
-    try:
-        results = collection.query(
-            query_embeddings=query_embeddings,
-            n_results=fetch_count,
-            where=_combine_where(conditions),
-            include=["distances"],
-        )
-    except Exception as e:
-        logger.warning("Search error in vault %s: %s", vault_name, e)
-        return []
+    n = fetch_count
+    while True:
+        try:
+            results = collection.query(
+                query_embeddings=query_embeddings,
+                n_results=n,
+                where=_combine_where(conditions),
+                include=["distances"],
+            )
+        except Exception as e:
+            logger.warning("Search error in vault %s: %s", vault_name, e)
+            return []
 
-    ids_batches = results.get("ids") or []
-    if not ids_batches or not ids_batches[0]:
-        return []
+        ids_batches = results.get("ids") or []
+        if not ids_batches or not ids_batches[0]:
+            return []
 
-    ids = ids_batches[0]
-    distances = (results.get("distances") or [[]])[0]
+        ids = ids_batches[0]
+        distances = (results.get("distances") or [[]])[0]
 
-    items: list[dict] = []
-    for i in range(len(ids)):
-        obs = get_observation(ids[i])
-        if obs is None:
-            continue  # deleted or diverged — the store row is authoritative
-        # Skip superseded observations unless explicitly requested
-        if obs.is_superseded and not include_superseded:
-            continue
-        # since/before window — applied here, not in the `where` clause.
-        if not _in_date_range(obs, date_bounds):
-            continue
-        ent = get_entity(obs.entity_id)
-        items.append({
-            "observation_id": obs.id,
-            "entity_id": obs.entity_id,
-            "entity_name": ent.name if ent else "",
-            "entity_type": ent.entity_type if ent else "",
-            "content": obs.content,
-            "source": obs.source,
-            "vault": ent.vault if ent else vault_name,
-            "distance": distances[i],
-            "graph_boosted": graph_boosted,
-            "superseded": obs.is_superseded,
-            "keyword_match": False,
-        })
-    return items
+        items: list[dict] = []
+        dead = 0
+        for i in range(len(ids)):
+            obs = get_observation(ids[i])
+            if obs is None:
+                dead += 1
+                continue  # deleted or diverged — the store row is authoritative
+            # Skip superseded observations unless explicitly requested
+            if obs.is_superseded and not include_superseded:
+                dead += 1
+                continue
+            # since/before window — applied here, not in the `where` clause.
+            if not _in_date_range(obs, date_bounds):
+                continue
+            ent = get_entity(obs.entity_id)
+            items.append({
+                "observation_id": obs.id,
+                "entity_id": obs.entity_id,
+                "entity_name": ent.name if ent else "",
+                "entity_type": ent.entity_type if ent else "",
+                "content": obs.content,
+                "source": obs.source,
+                "vault": ent.vault if ent else vault_name,
+                "distance": distances[i],
+                "graph_boosted": graph_boosted,
+                "superseded": obs.is_superseded,
+                "keyword_match": False,
+            })
+
+        if (not dead or len(items) >= fetch_count or len(ids) < n
+                or n >= _DEAD_REFETCH_CAP):
+            return items[:fetch_count]
+        n = min(_DEAD_REFETCH_CAP, n * 2)
 
 
 def _rank(items: list[dict]) -> list[dict]:
