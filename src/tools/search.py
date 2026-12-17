@@ -38,7 +38,11 @@ def invalidate_calibration_cache(vault: str | None = None) -> None:
         _calibration_cache.pop(vault, None)
 
 
-DEFAULT_N_RESULTS = 5
+# 15, not 5 (2026-12-17, 144 labelled queries, scratch/memeval2): a topic's
+# overlapping facts push answers past 5, and must-have recall went 0.53 at 5,
+# 0.69 at 10, 0.77 at 15, 0.83 at 20, with junk 0.9 -> 2.5 -> 4.4 -> 6.2 a search
+# (~410 -> ~1,140 tokens at 15). Larger rerankers gained at most 0.02.
+DEFAULT_N_RESULTS = 15
 
 # Without the relevance gate (src/indexer/reranker.py not loaded), the tool
 # never returns fewer than this many observations when the vault has anything
@@ -78,7 +82,7 @@ def search_memory(query: str, vault: str = "", n_results: int = DEFAULT_N_RESULT
     Args:
         query: Natural language query describing what you're looking for.
         vault: Vault to search (empty = search all vaults).
-        n_results: Most observations to return (default 5, max 30).
+        n_results: Most observations to return (default 15, max 30).
         entity_type: Optional entity type filter.
         since: Only include observations after this ISO date/datetime.
         before: Only include observations before this ISO date/datetime.

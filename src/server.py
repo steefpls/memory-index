@@ -455,7 +455,7 @@ def delete_relation(relation_id: str) -> str:
 
 @mcp.tool()
 @_guarded('vault')
-def search_memory(query: str, vault: str = "", n_results: int = 5,
+def search_memory(query: str, vault: str = "", n_results: int = 15,
                    entity_type: str = "",
                    since: str = "", before: str = "",
                    date_axis: str = "record",
@@ -469,8 +469,11 @@ def search_memory(query: str, vault: str = "", n_results: int = 5,
     sample of their facts. Candidates come from meaning (vector) and from
     shared words (BM25); a relevance check reads each with the query and
     drops what doesn't answer it, so a query memory can't answer returns one
-    "No memory matches" line, not padding. Ask for the default 5 unless you
-    want context: results 6-10 are about half useful but rarely essential.
+    "No memory matches" line, not padding. Leave n_results at the default
+    15: a topic's many related facts often push the answer past 5 (measured
+    2026-12-17: 15 finds 77% of the facts a question needs, 5 finds 53%).
+    Ask for 5 only to look up one known fact, and 25 when you need everything
+    on a topic.
 
     Facts are shown short: a long one ends "[+N words, obs=<id>]" and
     get_entity(<id>) returns it whole; a source is shown as its date, and
@@ -479,7 +482,7 @@ def search_memory(query: str, vault: str = "", n_results: int = 5,
     Args:
         query: Natural language query describing what you're looking for.
         vault: Vault to search (empty = search all vaults).
-        n_results: The most observations to return (default 5, max 30). A
+        n_results: The most observations to return (default 15, max 30). A
                    ceiling, not a target: fewer come back when fewer answer
                    the query, and asking for more won't add them.
         entity_type: Optional entity type filter.

@@ -267,7 +267,7 @@ In `text`, a fact longer than ~300 characters is cut and ends `[+N words, obs=<i
 
 ### Top-5 / min-3 selection rule
 
-- If **3 or more** observations clear the threshold, return the top `n_results` of them (default 5). An explicitly smaller `n_results` is honoured.
+- If **3 or more** observations clear the threshold, return the top `n_results` of them (default 15). An explicitly smaller `n_results` is honoured.
 - If **fewer than 3** clear it, return the best 3 overall anyway, with their real `LOW` / `NO MATCH` labels intact and a note that the fallback fired.
 
 The floor exists so a search never returns a bare "no results" when the vault does hold something adjacent — the caller sees the near-misses and judges them, rather than being told nothing exists. It is a floor for the threshold-shortfall case, not an override of a caller who asked for fewer results.
@@ -281,6 +281,8 @@ With the gate's model present (`src/indexer/reranker.py`, MiniLM-L6 cross-encode
 3. What is kept is ordered by Reciprocal Rank Fusion of the vector rank and the gate's rank (k=60), then capped at `n_results`. Sorting by the gate alone lost answers; fusing keeps the vector ranking's strength and lets a clear gate verdict move a fact up.
 
 `n_results` is a ceiling: when fewer pass, the text output says so on its first line. Measured on 86 labelled queries (2026-10-28, against the gate keeping vector order): must-have recall at 5 0.631 → 0.668 and at 10 0.720 → 0.771, nDCG@5 0.687 → 0.725, precision at 5 0.786 → 0.774, ~4 more pairs for the gate per search.
+
+The default `n_results` is 15 (was 5) since 2026-12-17. On 150 queries mined from real sessions and judged (144 answerable), a topic's many overlapping facts push answers past rank 5: must-have recall is 0.53 at 5, 0.69 at 10, 0.77 at 15 and 0.83 at 20, with 0.9, 2.5, 4.4 and 6.2 irrelevant facts per search, about 410 tokens at 5 and 1,140 at 15. Larger rerankers in MiniLM's place (MiniLM-L12, GTE ModernBERT, bge-reranker-v2-m3) gained at most 0.02 recall at 5, at 2-25x the time.
 
 ### Strategies
 

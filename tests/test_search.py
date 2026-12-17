@@ -208,9 +208,17 @@ class TestFlatObservationRanking(SearchTestCase):
         self.assertEqual([r["entity_id"] for r in payload["results"][:3]],
                          ["e1", "e1", "e1"])
 
-    def test_default_n_results_is_five(self):
+    def test_default_n_results_is_fifteen(self):
+        # Eight rows, all above the noise threshold: the default cap of 15
+        # returns every one (it was 5 before 2026-12-17).
+        from src.tools.search import DEFAULT_N_RESULTS
+        self.assertEqual(DEFAULT_N_RESULTS, 15)
         payload = self.search_json(vault="test")
-        self.assertEqual(len(payload["results"]), 5)
+        self.assertEqual(len(payload["results"]), 8)
+        self.assertEqual(payload["returned"], 8)
+
+    def test_explicit_smaller_n_results_is_honoured(self):
+        payload = self.search_json(vault="test", n_results=5)
         self.assertEqual(payload["returned"], 5)
 
     def test_ranked_best_first(self):
