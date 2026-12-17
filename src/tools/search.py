@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import threading
+import time
 from datetime import datetime, timezone
 
 from src.config import VAULTS, get_vault
@@ -19,7 +20,7 @@ from src.indexer.embedder import get_collection, get_embedding_function, get_act
 from src.indexer.calibration import get_thresholds
 from src.indexer.store import get_entity, get_observation
 from src.graph.traversal import spread_activation
-from src.indexer import reranker
+from src.indexer import judge, reranker
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +76,10 @@ def search_memory(query: str, vault: str = "", n_results: int = DEFAULT_N_RESULT
     under RERANK_MIN are dropped unless both rankings put them in their top
     RESCUE_RANK, and the rest are ordered by fusing the vector and gate ranks,
     capped at n_results; nothing passing the gate means one "no match" line.
-    Without it, results above the calibrated noise threshold are returned,
+    Meanwhile DeepSeek V4.1 Flash (src/indexer/judge.py) rates the same
+    candidates side by side; when it answers in time its ratings order the
+    results instead, private facts keeping their gate score on its scale.
+    Without the gate, results above the calibrated noise threshold are returned,
     capped at n_results, and if fewer than 3 clear it the best 3 overall come
     back anyway with their honest confidence labels.
 
@@ -201,6 +205,7 @@ def search_memory(query: str, vault: str = "", n_results: int = DEFAULT_N_RESULT
                 above = [item for item in ranked if item["confidence"] != "NO MATCH"]
 
     gated = False
+    judged: list[dict] | None = None
     if gate is not None:
         # The gate reads the vector ranking's best and BM25's best. A fact
         # both rank near the top is kept even when the gate scores it low:
@@ -218,6 +223,20 @@ def search_memory(query: str, vault: str = "", n_results: int = DEFAULT_N_RESULT
         pool_size = max(reranker.RERANK_POOL, 2 * n_results)
         pool = list({item["observation_id"]: item for item in
                      ranked[:pool_size] + [i for i in ranked if i["observation_id"] in lex_ids]}.values())
+        # DeepSeek rates the same pool, plus exact-string hits, while the gate
+        # runs; its order replaces the gate's when it answers in time, and the
+        # gate's stands when it doesn't (src/indexer/judge.py). Not for
+        # history searches: the judge marks down facts a newer one replaces.
+        jpool: list[dict] = []
+        jfut, jstart = None, 0.0
+        if not include_superseded and judge.available():
+            jpool = pool + _keyword_extras(query, pool, ranked, vault_names, entity_type,
+                                           date_bounds, n_results)
+            remote = [i for i in jpool if i["vault"] not in judge.LOCAL_VAULTS]
+            if remote:
+                jstart = time.monotonic()
+                jfut = judge.submit(query, [(i["observation_id"], _fact_text(i), _fact_date(i))
+                                            for i in remote])
         if _apply_gate(gate, query, pool):
             gated = True
             vec_rank = {item["observation_id"]: r for r, item in enumerate(ranked)}
@@ -235,6 +254,9 @@ def search_memory(query: str, vault: str = "", n_results: int = DEFAULT_N_RESULT
             above.sort(key=lambda i: -(1 / (_RRF_K + vec_rank[i["observation_id"]])
                                        + 1 / (_RRF_K + gate_rank[i["observation_id"]])))
             selected = above[:n_results]
+            ratings = judge.collect(jfut, jstart)
+            if ratings is not None:
+                judged = _judged_order(query, gate, jpool, ratings, ranked, lex_ids)
     if not gated:
         if len(above) >= MIN_RESULTS:
             selected = above[:n_results]
@@ -243,50 +265,61 @@ def search_memory(query: str, vault: str = "", n_results: int = DEFAULT_N_RESULT
             # the best few anyway rather than an empty result, labels intact.
             selected = ranked[:MIN_RESULTS]
 
-    # Keyword fallback: vector search is primary, but embeddings systematically
-    # miss exact strings (file paths, identifiers, numbers — "prod.pem" is far
-    # from everything in vector space). Run an exact-substring scan over the
-    # SQLite store when the vector results are all weak (no HIGH/MEDIUM) or
-    # the query itself looks like an exact string.
-    #
-    # keyword_match is a property of the (query, observation) pair, not of the
-    # retrieval path: a vector hit that also substring-matches is upgraded in
-    # place (real score kept, keyword tag added), and matches the vector pass
-    # missed are appended as keyword-only hits with NO fabricated distance.
-    keyword_hits: list[dict] = []
-    weak = not any(item.get("confidence") in ("HIGH", "MEDIUM")
-                   for item in ranked)
-    if weak or _looks_like_exact_query(query):
-        keyword_hits = _keyword_search(
-            query, vault_names, entity_type, include_superseded,
-            date_bounds, exclude_ids=set(),
-            limit=len(selected) + n_results,
-        )
-    kw_by_id = {h["observation_id"]: h for h in keyword_hits}
-    for item in selected:
-        if item["observation_id"] in kw_by_id:
-            item["keyword_match"] = True
-    selected_ids = {item["observation_id"] for item in selected}
-    appended = [h for h in keyword_hits
-                if h["observation_id"] not in selected_ids][:n_results]
-    if gated:
-        # Exact-string hits answer to the same gate and count toward n_results.
-        if appended and _apply_gate(gate, query, appended):
-            appended = [h for h in appended if h["rerank"] >= reranker.RERANK_MIN]
-        combined = (selected + appended)[:n_results]
+    if judged is not None:
+        # The judge's pool already held the exact-string hits, so they are
+        # ranked by rating like everything else.
+        above = judged
+        combined = judged[:n_results]
     else:
-        combined = selected + appended
+        # Keyword fallback: vector search is primary, but embeddings
+        # systematically miss exact strings (file paths, identifiers, numbers
+        # — "prod.pem" is far from everything in vector space). Run an
+        # exact-substring scan over the SQLite store when the vector results
+        # are all weak (no HIGH/MEDIUM) or the query itself looks like an
+        # exact string.
+        #
+        # keyword_match is a property of the (query, observation) pair, not of
+        # the retrieval path: a vector hit that also substring-matches is
+        # upgraded in place (real score kept, keyword tag added), and matches
+        # the vector pass missed are appended as keyword-only hits with NO
+        # fabricated distance.
+        keyword_hits: list[dict] = []
+        weak = not any(item.get("confidence") in ("HIGH", "MEDIUM")
+                       for item in ranked)
+        if weak or _looks_like_exact_query(query):
+            keyword_hits = _keyword_search(
+                query, vault_names, entity_type, include_superseded,
+                date_bounds, exclude_ids=set(),
+                limit=len(selected) + n_results,
+            )
+        kw_by_id = {h["observation_id"]: h for h in keyword_hits}
+        for item in selected:
+            if item["observation_id"] in kw_by_id:
+                item["keyword_match"] = True
+        selected_ids = {item["observation_id"] for item in selected}
+        appended = [h for h in keyword_hits
+                    if h["observation_id"] not in selected_ids][:n_results]
+        if gated:
+            # Exact-string hits answer to the same gate and count toward n_results.
+            if appended and _apply_gate(gate, query, appended):
+                appended = [h for h in appended if h["rerank"] >= reranker.RERANK_MIN]
+            combined = (selected + appended)[:n_results]
+        else:
+            combined = selected + appended
 
     from src.tools.stale import record_hits
     record_hits([item["observation_id"] for item in combined])
 
+    ranked_by = (judge.MODEL if judged is not None else
+                 "minilm" if gated else "vector")
     if gated and not combined:
         if output_format == "json":
-            return _format_json([], query, strategy=strategy, above_threshold_count=0)
+            return _format_json([], query, strategy=strategy, above_threshold_count=0,
+                                ranked_by=ranked_by)
         return f"No memory matches '{query}'."
     if output_format == "json":
         return _format_json(combined, query, strategy=strategy,
-                            above_threshold_count=len(above))
+                            above_threshold_count=len(above), ranked_by=ranked_by)
     text = _format_text(combined, query, above_threshold_count=len(above))
     if gated and len(combined) < n_results:
         # n_results is a ceiling: say so, or a caller asking for 10 and
@@ -364,6 +397,71 @@ def _apply_gate(gate, query: str, items: list[dict]) -> bool:
     for item, s in zip(items, scores):
         item["rerank"] = float(s)
     return True
+
+
+def _fact_text(item: dict) -> str:
+    return f"{item.get('entity_type', '')}: {item.get('entity_name', '')}\n{item.get('content', '')}"
+
+
+def _fact_date(item: dict) -> str:
+    obs = get_observation(item["observation_id"])
+    if obs is None:
+        return ""
+    return ((getattr(obs, "occurred_at", None) or obs.created_at or "")[:10])
+
+
+def _keyword_extras(query: str, pool: list[dict], ranked: list[dict], vault_names: list[str],
+                    entity_type: str, date_bounds: tuple, n_results: int) -> list[dict]:
+    """The exact-string hits the judge reads beside the pool, under the
+    local path's conditions (weak vector results, or a query that reads as an
+    exact string); pool facts that match are tagged keyword_match."""
+    weak = not any(item.get("confidence") in ("HIGH", "MEDIUM") for item in ranked)
+    if not (weak or _looks_like_exact_query(query)):
+        return []
+    hits = _keyword_search(query, vault_names, entity_type, False, date_bounds,
+                           exclude_ids=set(), limit=len(pool) + n_results)
+    in_pool = {item["observation_id"]: item for item in pool}
+    for h in hits:
+        if h["observation_id"] in in_pool:
+            in_pool[h["observation_id"]]["keyword_match"] = True
+    return [h for h in hits if h["observation_id"] not in in_pool][:n_results]
+
+
+def _judged_order(query: str, gate, items: list[dict], ratings: dict[str, int],
+                  ranked: list[dict], lex_ids: dict[str, int]) -> list[dict]:
+    """`items` the judge rated, best first, each with item["judge"] 0-3.
+
+    Private facts were never sent: their MiniLM score is mapped onto the
+    same scale (judge.LOCAL_AS_3 / LOCAL_AS_2; passing the gate or rescue
+    is a 1). Rating 0 is dropped, and a 1 ("same topic, doesn't help") is
+    kept only when something rates 2 or more, so a query memory can't
+    answer still gets one "No memory matches" line. Ties go to the fact
+    the vector and BM25 rankings put first. Measured against fusing the
+    judge's rank with the vector rank as the gate does: ordering by rating
+    gained about twice as much (2026-12-17)."""
+    unscored = [i for i in items if i["vault"] in judge.LOCAL_VAULTS and "rerank" not in i]
+    if unscored and not _apply_gate(gate, query, unscored):
+        for i in unscored:
+            i["rerank"] = 0.0
+    vec_rank = {item["observation_id"]: r for r, item in enumerate(ranked)}
+    for i in items:
+        oid = i["observation_id"]
+        if i["vault"] in judge.LOCAL_VAULTS:
+            g = i.get("rerank", 0.0)
+            rescued = (vec_rank.get(oid, RESCUE_RANK) < RESCUE_RANK
+                       and lex_ids.get(oid, RESCUE_RANK) < RESCUE_RANK)
+            i["judge"] = (3 if g >= judge.LOCAL_AS_3 else 2 if g >= judge.LOCAL_AS_2
+                          else 1 if g >= reranker.RERANK_MIN or rescued else 0)
+        else:
+            i["judge"] = ratings.get(oid, 0)
+    if not any(i["judge"] >= 2 for i in items):
+        return []
+
+    def prior(i: dict) -> float:
+        oid = i["observation_id"]
+        return 1 / (_RRF_K + vec_rank.get(oid, 200)) + 1 / (_RRF_K + lex_ids.get(oid, 200))
+
+    return sorted((i for i in items if i["judge"] >= 1), key=lambda i: (-i["judge"], -prior(i)))
 
 
 def _build_where_conditions(entity_type: str) -> list[dict]:
@@ -798,8 +896,8 @@ def _format_text(results: list[dict], query: str,
         )
     if n_keyword:
         lines.append(
-            f"note: {n_keyword} keyword (exact-substring) match(es) appended "
-            f"below, tagged 'keyword' — no vector score applies."
+            f"note: {n_keyword} keyword (exact-substring) match(es) below, "
+            f"tagged 'keyword' — no vector score applies."
         )
 
     last_key = None
@@ -836,11 +934,14 @@ def _format_text(results: list[dict], query: str,
 
 
 def _format_json(results: list[dict], query: str, strategy: str = "semantic",
-                 above_threshold_count: int | None = None) -> str:
+                 above_threshold_count: int | None = None,
+                 ranked_by: str | None = None) -> str:
     """Flat ranked list of observation objects — no entity nesting.
 
     Keyword hits set keyword_match=true with confidence "KEYWORD" and null
-    distance/relevance_pct: no score is fabricated for them.
+    distance/relevance_pct: no score is fabricated for them. ranked_by names
+    what ordered the results (the judge's model, "minilm" or "vector"), and
+    each result's "judge" is its 0-3 rating when the judge ranked them.
     """
     payload = {
         "query": query,
@@ -848,6 +949,7 @@ def _format_json(results: list[dict], query: str, strategy: str = "semantic",
         "returned": len(results),
         "above_threshold": above_threshold_count,
         "keyword_matches": sum(1 for r in results if r.get("keyword_match")),
+        "ranked_by": ranked_by,
         "results": [],
     }
     for i, item in enumerate(results):
@@ -870,6 +972,7 @@ def _format_json(results: list[dict], query: str, strategy: str = "semantic",
                 "superseded": bool(item.get("superseded")),
                 "keyword_match": True,
                 "rerank": item.get("rerank"),
+                "judge": item.get("judge"),
             })
             continue
         confidence = _confidence_label(item["distance"], vault)
@@ -891,5 +994,6 @@ def _format_json(results: list[dict], query: str, strategy: str = "semantic",
             "keyword_match": bool(item.get("keyword_match")),
             "rerank": item.get("rerank"),
             "rescued": bool(item.get("rescued")),
+            "judge": item.get("judge"),
         })
     return json.dumps(payload, indent=2)

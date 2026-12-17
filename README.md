@@ -62,7 +62,7 @@ analysis (`analyze_graph`, `visualize_graph`) are hidden from that list:
 
 | Tool | Purpose |
 |------|---------|
-| `search_memory` | Observation-level search (vector + BM25, then a relevance gate) with calibrated confidence, temporal / type / superseded filters, opt-in graph expansion |
+| `search_memory` | Observation-level search (vector + BM25, then DeepSeek or the local relevance gate ranks them) with calibrated confidence, temporal / type / superseded filters, opt-in graph expansion |
 | `query_timeline` | Observations across a time range, ordered chronologically |
 | `point_in_time` | What was known about an entity as of a given timestamp |
 | `get_temporal_neighbors` | Entities whose observations sit temporally adjacent to a given entity's |
@@ -284,6 +284,17 @@ With the gate's model present (`src/indexer/reranker.py`, MiniLM-L6 cross-encode
 
 The default `n_results` is 15 (was 5) since 2026-12-17. On 150 queries mined from real sessions and judged (144 answerable), a topic's many overlapping facts push answers past rank 5: must-have recall is 0.53 at 5, 0.69 at 10, 0.77 at 15 and 0.83 at 20, with 0.9, 2.5, 4.4 and 6.2 irrelevant facts per search, about 410 tokens at 5 and 1,140 at 15. Larger rerankers in MiniLM's place (MiniLM-L12, GTE ModernBERT, bge-reranker-v2-m3) gained at most 0.02 recall at 5, at 2-25x the time.
 
+### DeepSeek judge
+
+Since 2026-12-17 the gate's ordering is replaced, when it can be, by DeepSeek V4.1 Flash on OpenCode Go (`src/indexer/judge.py`). It is sent all of a search's candidates in one call — the gate's pool plus exact-string hits, each with its entity and date, in a shuffled order — and rates each 0-3 (3 answers the query, 2 useful context, 1 same topic but no help, 0 unrelated). Results are ordered by rating, ties to the fact the vector and BM25 rankings put first. Rating 0 is dropped, and a 1 is kept only when something rates 2 or more, so a query memory can't answer still returns one "No memory matches" line. The json output's `ranked_by` says which ranking a search used, and each result's `judge` is its rating.
+
+The gate couldn't do this because it reads one fact at a time: of the must-haves it missed at 15, 114 of 122 were already among the candidates it scored, outranked by facts on the same topic that don't answer the question. On the 150 labelled queries, must-have recall went 0.53 → 0.66 at 5, 0.69 → 0.83 at 10 and 0.77 → 0.90 at 15, with irrelevant facts in the top 15 at 4.4 → 3.9. On work and business facts alone the gain held on the 50 held-out queries. Ordering by the rating beat fusing it with the vector rank the way the gate's score is fused (about +0.16 against +0.08 at 5). The labels came from LLM judges, which may flatter an LLM ranker.
+
+- **Private facts are never sent.** Facts in the private vault keep their MiniLM score, mapped onto the same scale (0.95 or more is a 3, 0.5 or more a 2, passing the gate or rescue a 1). A search of the private vault alone, or one whose candidates are all private, makes no call.
+- **Cost:** about 3,000 input tokens a search, one call, p50 about 2-3 s and p90 about 5 s, against ~0.3 s for the gate alone. On the Go subscription that is about $0.0006 of allowance a search. The gate runs in parallel, so a fallback costs no extra time.
+- **Fallback to the gate's ranking** on a timeout (`MEMORY_INDEX_JUDGE_TIMEOUT`, default 8 s), an HTTP error, an answer that rates under 90% of the facts, or no Go key; a key that gets 401 is skipped for the next. History searches (`include_superseded=true`) always use the gate, since the judge marks down facts that newer ones replace.
+- **Settings:** `MEMORY_INDEX_JUDGE=off` turns it off. The key is `OPENCODE_GO_API_KEY`, else OpenCode's own login under the profile (`~/.local/share/opencode/opencode.db`, then `auth.json`), as orchestrator-hub reads it. The tests never reach the network: `tests/conftest.py` gives every test no key.
+
 ### Strategies
 
 - **`semantic`** (default) — vector search only. No graph traversal happens at all.
@@ -439,6 +450,7 @@ src/
 │   ├── db.py              # SQLite DAL (row-level transactions, legacy-JSON auto-migration)
 │   ├── embedder.py        # ONNX embedder singleton (CPU or CUDA) + ChromaDB client
 │   ├── reranker.py        # MiniLM-L6 cross-encoder: the search relevance gate
+│   ├── judge.py           # DeepSeek V4.1 Flash on OpenCode Go: rates a search's candidates
 │   ├── calibration.py     # Per-vault distance thresholds (randomly sampled probes)
 │   └── store.py           # Entity/observation CRUD, in-memory cache over SQLite, RLock
 ├── graph/
@@ -486,4 +498,4 @@ uv run --extra dev --frozen python -m pytest -q tests
 
 Tests run in random order across xdist workers (up to 6). `TEST_SEED=<n>` replays an order (it is printed first; `off` keeps file order) and `TEST_WORKERS=1` runs serially. Tests never touch the checkout's own `data/`.
 
-486 tests across 23 files, covering entity CRUD and superseding, entity merge, batched observation writes, SQLite persistence and the legacy-JSON migration, concurrency, ontology enforcement, observation-level search ranking, the relevance gate and BM25, short fact rendering, keyword fallback, long-text guard, graph traversal and analysis, the librarian, temporal queries on both time axes, vault export/import round-trips, the private vault, settings loading, the embed endpoint, `/inflight`, GPU session handling, backup settings, maintenance, the eval harness, and the tool layer. The embedder is mocked throughout, so the suite runs without the ONNX model or a GPU.
+555 tests across 24 files, covering entity CRUD and superseding, entity merge, batched observation writes, SQLite persistence and the legacy-JSON migration, concurrency, ontology enforcement, observation-level search ranking, the relevance gate and BM25, the DeepSeek judge and its fallbacks, short fact rendering, keyword fallback, long-text guard, graph traversal and analysis, the librarian, temporal queries on both time axes, vault export/import round-trips, the private vault, settings loading, the embed endpoint, `/inflight`, GPU session handling, backup settings, maintenance, the eval harness, and the tool layer. The embedder is mocked throughout, so the suite runs without the ONNX model or a GPU.

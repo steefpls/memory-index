@@ -142,3 +142,20 @@ def _chroma_outside_the_repo(tmp_path_factory):
     embedder.CHROMA_DIR = tmp_path_factory.mktemp("chroma")
     yield
     embedder.CHROMA_DIR = real
+
+
+# ─── no test calls OpenCode Go ───────────────────────────────────────────
+# The search judge (src/indexer/judge.py) finds a Go key in the profile's
+# OpenCode login, and the deploy gate runs this suite on steef-server, where
+# there is one. Every test sees no key, so search takes the local path;
+# tests/test_judge.py gives its own fake key and a fake answer.
+@pytest.fixture(autouse=True)
+def _judge_has_no_key(monkeypatch):
+    import src.indexer.judge as judge
+
+    monkeypatch.setattr(judge, "_keys", lambda: [])
+    monkeypatch.setattr(judge, "_post", _no_network)
+
+
+def _no_network(*args, **kwargs):
+    raise AssertionError("a test reached OpenCode Go")

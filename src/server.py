@@ -467,13 +467,14 @@ def search_memory(query: str, vault: str = "", n_results: int = 15,
     Every matching observation is ranked flat by calibrated relevance — results
     are individual facts with their entity as context, not entities with a
     sample of their facts. Candidates come from meaning (vector) and from
-    shared words (BM25); a relevance check reads each with the query and
-    drops what doesn't answer it, so a query memory can't answer returns one
-    "No memory matches" line, not padding. Leave n_results at the default
-    15: a topic's many related facts often push the answer past 5 (measured
-    2026-12-17: 15 finds 77% of the facts a question needs, 5 finds 53%).
-    Ask for 5 only to look up one known fact, and 25 when you need everything
-    on a topic.
+    shared words (BM25); a relevance check (DeepSeek V4.1 Flash reading them
+    side by side; the local MiniLM model for private facts and whenever
+    DeepSeek is unavailable) ranks them and drops what doesn't answer the
+    query, so a query memory can't answer returns one "No memory matches"
+    line, not padding. Leave n_results at the default 15: a topic's many
+    related facts often push the answer past 5 (measured 2026-12-17: 15
+    finds 90% of the facts a question needs, 5 finds 66%). Ask for 5 only to
+    look up one known fact, and 25 when you need everything on a topic.
 
     Facts are shown short: a long one ends "[+N words, obs=<id>]" and
     get_entity(<id>) returns it whole; a source is shown as its date, and
