@@ -305,6 +305,12 @@ class GemmaEmbedder(EmbeddingFunction[Documents]):
     """
 
     _releaser: "_ArenaReleaser | None" = None
+    # Held around every use of the tokenizer. Each call sets the shared
+    # instance's padding and truncation, and the Rust object refuses that
+    # ("Already borrowed") while another thread is encoding: 227 of 320
+    # embeds failed with 8 threads before this (2026-12-17). Searches run in
+    # worker threads, beside POST /embed and saves.
+    _tok_lock = threading.Lock()
 
     def __init__(self):
         self._ort_session = None
@@ -418,9 +424,7 @@ class GemmaEmbedder(EmbeddingFunction[Documents]):
         """Run a single dummy inference to initialize the session."""
         if self._ort_session is not None:
             import numpy as np
-            dummy = self._tokenizer(["warmup"], return_tensors="np",
-                                    padding=True, truncation=True,
-                                    max_length=EMBED_MAX_TOKENS)
+            dummy = self._tokenize(["warmup"])
             feed = {
                 "input_ids": dummy["input_ids"].astype(np.int64),
                 "attention_mask": dummy["attention_mask"].astype(np.int64),
@@ -474,21 +478,27 @@ class GemmaEmbedder(EmbeddingFunction[Documents]):
     def _embed_lengths(self, texts: list[str]) -> list[int]:
         """Truncated token length per text (no padding, no inference)."""
         tok = self._tokenizer
-        if isinstance(tok, _FastTokenizerWrapper):
-            tok._tok.enable_truncation(max_length=EMBED_MAX_TOKENS)
-            tok._tok.no_padding()
-            return [len(e.ids) for e in tok._tok.encode_batch(list(texts))]
-        enc = tok(list(texts), padding=False, truncation=True,
-                  max_length=EMBED_MAX_TOKENS)["input_ids"]
-        return [len(row) for row in enc]
+        with self._tok_lock:
+            if isinstance(tok, _FastTokenizerWrapper):
+                tok._tok.enable_truncation(max_length=EMBED_MAX_TOKENS)
+                tok._tok.no_padding()
+                return [len(e.ids) for e in tok._tok.encode_batch(list(texts))]
+            enc = tok(list(texts), padding=False, truncation=True,
+                      max_length=EMBED_MAX_TOKENS)["input_ids"]
+            return [len(row) for row in enc]
+
+    def _tokenize(self, texts: list[str]) -> dict:
+        """Padded, truncated model input for one batch."""
+        with self._tok_lock:
+            return self._tokenizer(texts, return_tensors="np",
+                                   padding=True, truncation=True,
+                                   max_length=EMBED_MAX_TOKENS)
 
     def _onnx_embed_batch(self, texts: list[str]) -> list[list[float]]:
         """Run one bounded inference batch through the ONNX session."""
         import numpy as np
 
-        inp = self._tokenizer(list(texts), return_tensors="np",
-                              padding=True, truncation=True,
-                              max_length=EMBED_MAX_TOKENS)
+        inp = self._tokenize(list(texts))
         ids = inp["input_ids"].astype(np.int64)
         mask = inp["attention_mask"].astype(np.int64)
         feed = {"input_ids": ids, "attention_mask": mask}
@@ -500,9 +510,7 @@ class GemmaEmbedder(EmbeddingFunction[Documents]):
             logger.warning("Batch embed failed, falling back to individual: %s", str(e)[:120])
             results = []
             for text in texts:
-                inp1 = self._tokenizer([text], return_tensors="np",
-                                       padding=True, truncation=True,
-                                       max_length=EMBED_MAX_TOKENS)
+                inp1 = self._tokenize([text])
                 ids1 = inp1["input_ids"].astype(np.int64)
                 mask1 = inp1["attention_mask"].astype(np.int64)
                 out1 = self._run({"input_ids": ids1, "attention_mask": mask1})[0]

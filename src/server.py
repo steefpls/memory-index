@@ -35,7 +35,9 @@ from src import envload  # noqa: E402
 
 _SETTINGS_LINE = envload.load(Path(_project_root))
 
+import anyio
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from src.config import DATA_DIR, LOG_FILE, PROJECT_ROOT
 
@@ -98,6 +100,26 @@ def _guarded(*vault_params: str):
             return fn(*args, **kwargs)
         return run
     return wrap
+
+
+def _threaded_tool(**tool_kwargs):
+    """Like @mcp.tool(), but each call runs in a worker thread.
+
+    FastMCP runs a plain `def` tool on the server's one event loop, so while
+    it runs nothing else is answered, not even a finished call's reply. That
+    was fine at 0.3 s a search; waiting 2-3 s for DeepSeek, three searches
+    sent together all came back after 6.0 s against 2.4 s for one
+    (2026-12-17). Only for a tool whose whole path is thread-safe. The
+    caller's identity (src/access.py, a ContextVar) goes with the call: anyio
+    copies the context into the thread. The name stays bound to the plain
+    function, for direct callers."""
+    def register(fn):
+        @functools.wraps(fn)
+        async def run(*args, **kwargs):
+            return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+        mcp.tool(**tool_kwargs)(run)
+        return fn
+    return register
 
 
 # ========== Entity Tools ==========
@@ -453,7 +475,10 @@ def delete_relation(relation_id: str) -> str:
 
 # ========== Search Tools ==========
 
-@mcp.tool()
+# readOnlyHint: Claude Code sends a tool's calls in parallel only when the
+# server marks it read-only (code.claude.com/docs/en/mcp), and one at a time
+# otherwise. A search changes no fact; it only counts what it returned.
+@_threaded_tool(annotations=ToolAnnotations(readOnlyHint=True))
 @_guarded('vault')
 def search_memory(query: str, vault: str = "", n_results: int = 15,
                    entity_type: str = "",
